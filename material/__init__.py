@@ -7,7 +7,7 @@ import bmesh
 import blf
 import gpu
 import numpy as np
-from mathutils import Matrix
+from mathutils import Matrix, Vector
 from bpy.props import (
     IntProperty,
     FloatProperty,
@@ -437,6 +437,190 @@ def bake_ambient_occlusion_into_albedo(
         bpy.data.images.remove(ao_img, do_unlink=True)
 
 
+def bake_edge_highlight_into_albedo(
+    context: bpy.types.Context,
+    target_objs: list[bpy.types.Object],
+    albedo_img: bpy.types.Image,
+    resolution: int,
+    edge_strength: float,
+    edge_radius: float = 0.02,
+) -> None:
+    """
+    Bake convex hard-surface edge highlights via Cycles ShaderNodeBevel and
+    screen-blend them into `albedo_img` so low-poly edges pop cleanly.
+    """
+    if not target_objs or edge_strength <= 0.0:
+        return
+
+    edge_img = create_fresh_image("__RobloxAtlas_Edge_Temp", resolution, is_data=True)
+    edge_mat = bpy.data.materials.new(name="__RobloxAtlas_Edge_BakeMat")
+    edge_mat.use_nodes = True
+    nodes = edge_mat.node_tree.nodes
+    links = edge_mat.node_tree.links
+    nodes.clear()
+
+    out_node = nodes.new(type="ShaderNodeOutputMaterial")
+    out_node.location = (550, 0)
+
+    emit_node = nodes.new(type="ShaderNodeEmission")
+    emit_node.location = (350, 0)
+    links.new(emit_node.outputs["Emission"], out_node.inputs["Surface"])
+
+    # edge_mask = clamp((1.0 - dot(Bevel.Normal, Geometry.Normal)) * 4.0, 0, 1)
+    geom_node = nodes.new(type="ShaderNodeNewGeometry")
+    geom_node.location = (-350, 120)
+
+    bevel_node = nodes.new(type="ShaderNodeBevel")
+    bevel_node.location = (-350, -80)
+    bevel_node.samples = 4
+    bevel_node.inputs["Radius"].default_value = edge_radius
+
+    dot_node = nodes.new(type="ShaderNodeVectorMath")
+    dot_node.operation = 'DOT_PRODUCT'
+    dot_node.location = (-150, 40)
+    links.new(geom_node.outputs["Normal"], dot_node.inputs[0])
+    links.new(bevel_node.outputs["Normal"], dot_node.inputs[1])
+
+    sub_node = nodes.new(type="ShaderNodeMath")
+    sub_node.operation = 'SUBTRACT'
+    sub_node.location = (20, 40)
+    sub_node.inputs[0].default_value = 1.0
+    links.new(dot_node.outputs["Value"], sub_node.inputs[1])
+
+    mul_node = nodes.new(type="ShaderNodeMath")
+    mul_node.operation = 'MULTIPLY'
+    mul_node.use_clamp = True
+    mul_node.location = (180, 40)
+    mul_node.inputs[1].default_value = 4.0
+    links.new(sub_node.outputs["Value"], mul_node.inputs[0])
+    links.new(mul_node.outputs["Value"], emit_node.inputs["Color"])
+
+    target_tex = nodes.new(type="ShaderNodeTexImage")
+    target_tex.location = (180, -200)
+    target_tex.image = edge_img
+    nodes.active = target_tex
+    target_tex.select = True
+
+    scene = context.scene
+    prev_engine = scene.render.engine
+    prev_samples = scene.cycles.samples if hasattr(scene, "cycles") else None
+    prev_selected = list(context.selected_objects)
+    prev_active = context.view_layer.objects.active
+
+    try:
+        for obj in target_objs:
+            obj.data.materials.clear()
+            obj.data.materials.append(edge_mat)
+            for poly in obj.data.polygons:
+                poly.material_index = 0
+
+        bpy.ops.object.select_all(action='DESELECT')
+        for obj in target_objs:
+            obj.select_set(True)
+        context.view_layer.objects.active = target_objs[0]
+
+        scene.render.engine = 'CYCLES'
+        scene.cycles.samples = 1
+        bpy.ops.object.bake(
+            type='EMIT',
+            use_clear=True,
+            margin=2,
+            use_selected_to_active=False,
+        )
+
+        total_floats = resolution * resolution * 4
+        edge_buf = np.empty(total_floats, dtype=np.float32)
+        edge_img.pixels.foreach_get(edge_buf)
+        edge_arr = edge_buf.reshape((resolution, resolution, 4))
+
+        albedo_buf = np.empty(total_floats, dtype=np.float32)
+        albedo_img.pixels.foreach_get(albedo_buf)
+        albedo_arr = albedo_buf.reshape((resolution, resolution, 4))
+
+        highlight = edge_arr[:, :, :3] * edge_strength
+        albedo_arr[:, :, :3] = np.clip(
+            albedo_arr[:, :, :3] + highlight * (1.0 - albedo_arr[:, :, :3]),
+            0.0,
+            1.0,
+        )
+
+        albedo_img.pixels.foreach_set(albedo_arr.ravel())
+        albedo_img.update()
+        albedo_img.pack()
+    finally:
+        scene.render.engine = prev_engine
+        if prev_samples is not None and hasattr(scene, "cycles"):
+            scene.cycles.samples = prev_samples
+
+        bpy.ops.object.select_all(action='DESELECT')
+        for obj in prev_selected:
+            if obj.name in bpy.data.objects:
+                obj.select_set(True)
+        if prev_active and prev_active.name in bpy.data.objects:
+            context.view_layer.objects.active = prev_active
+
+        bpy.data.materials.remove(edge_mat, do_unlink=True)
+        bpy.data.images.remove(edge_img, do_unlink=True)
+
+
+def smart_uv_unwrap_solid_faces(
+    context: bpy.types.Context,
+    target_objs: list[bpy.types.Object],
+    region_lookup: dict[str, dict],
+) -> None:
+    """
+    Run Blender's default Smart UV Project on solid-color faces so they have
+    clean, non-overlapping UVs before packing/AO baking, while leaving
+    gradient/image-textured UVs untouched.
+    """
+    prev_selected = list(context.selected_objects)
+    prev_active = context.view_layer.objects.active
+
+    try:
+        for obj in target_objs:
+            if not obj.data.uv_layers:
+                obj.data.uv_layers.new(name="UVMap")
+
+            bpy.ops.object.select_all(action='DESELECT')
+            obj.select_set(True)
+            context.view_layer.objects.active = obj
+
+            bpy.ops.object.mode_set(mode='EDIT')
+            bm = bmesh.from_edit_mesh(obj.data)
+            bm.faces.ensure_lookup_table()
+
+            has_solid = False
+            for face in bm.faces:
+                s_idx = face.material_index
+                slot = obj.material_slots[s_idx] if s_idx < len(obj.material_slots) else None
+                mat = slot.material if slot else None
+                mat_key = mat.name if mat else f"__EmptySlot_{s_idx}"
+                reg = region_lookup.get(mat_key)
+                is_solid = reg is not None and reg.get("image") is None
+                face.select_set(is_solid)
+                if is_solid:
+                    has_solid = True
+
+            bmesh.update_edit_mesh(obj.data)
+            if has_solid:
+                bpy.ops.uv.smart_project(
+                    angle_limit=math.radians(66.0),
+                    island_margin=0.0,
+                    correct_aspect=True,
+                    scale_to_bounds=False,
+                )
+            bpy.ops.object.mode_set(mode='OBJECT')
+    finally:
+        if context.active_object and context.active_object.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        bpy.ops.object.select_all(action='DESELECT')
+        for obj in prev_selected:
+            if obj.name in bpy.data.objects:
+                obj.select_set(True)
+        if prev_active and prev_active.name in bpy.data.objects:
+            context.view_layer.objects.active = prev_active
+
+
 # ---------------------------------------------------------------------------
 # Non-Destructive Backup & Restore System
 # ---------------------------------------------------------------------------
@@ -803,7 +987,39 @@ class RobloxAtlasSettings(PropertyGroup):
         description="Cycles samples for Ambient Occlusion baking",
         default=16,
         min=4,
-        max=128,
+        max=256,
+    )
+
+    smart_uv_solid: BoolProperty(
+        name="Smart UV Unwrap Solid Materials",
+        description="Run Blender's default Smart UV Project on solid-color faces before packing (gradient/image UVs are kept intact)",
+        default=True,
+    )
+
+    edge_highlight: FloatProperty(
+        name="Edge Highlight",
+        description="Brighten convex hard-surface edges in the baked atlas so low-poly silhouettes pop",
+        default=0.0,
+        min=0.0,
+        max=1.0,
+        subtype='FACTOR',
+    )
+
+    edge_radius: FloatProperty(
+        name="Edge Width",
+        description="Bevel radius used to detect sharp edges for Edge Highlight",
+        default=0.02,
+        min=0.001,
+        max=0.5,
+    )
+
+    auto_smooth_angle: FloatProperty(
+        name="Smooth Angle",
+        description="Angle threshold for Clean & Auto-Smooth normals",
+        default=math.radians(35.0),
+        min=0.0,
+        max=math.radians(180.0),
+        subtype='ANGLE',
     )
 
 
@@ -923,6 +1139,9 @@ class ROBLOX_OT_generate_material_atlas(Operator):
             padding_ratio=settings.uv_padding,
         )
 
+        if settings.smart_uv_solid:
+            smart_uv_unwrap_solid_faces(context, target_objs, region_lookup)
+
         atlas_mat_name = f"{base_atlas_name}_Mat"
         for obj in target_objs:
             mesh = obj.data
@@ -962,6 +1181,16 @@ class ROBLOX_OT_generate_material_atlas(Operator):
                 ao_strength=settings.ao_strength,
                 ao_distance=settings.ao_distance,
                 ao_samples=settings.ao_samples,
+            )
+
+        if settings.edge_highlight > 0.0:
+            bake_edge_highlight_into_albedo(
+                context=context,
+                target_objs=target_objs,
+                albedo_img=textures["albedo"],
+                resolution=resolution,
+                edge_strength=settings.edge_highlight,
+                edge_radius=settings.edge_radius,
             )
 
         for obj in target_objs:
@@ -1078,6 +1307,190 @@ class ROBLOX_OT_export_fbx(Operator):
         return {'FINISHED'}
 
 
+class ROBLOX_OT_prep_mesh(Operator):
+    """Merge doubles, remove loose geometry, recalculate outside normals, and shade auto-smooth"""
+
+    bl_idname = "roblox_atlas.prep_mesh"
+    bl_label = "Clean & Auto-Smooth"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return any(obj.type == 'MESH' for obj in context.selected_objects)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = context.scene.roblox_atlas_settings
+        if context.active_object and context.active_object.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        selected_meshes = [o for o in context.selected_objects if o.type == 'MESH']
+        angle = settings.auto_smooth_angle
+        merged_total = 0
+
+        for obj in selected_meshes:
+            mesh = obj.data
+            bm = bmesh.new()
+            bm.from_mesh(mesh)
+
+            before_verts = len(bm.verts)
+            bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=0.0001)
+            merged_total += max(0, before_verts - len(bm.verts))
+
+            # Remove loose vertices and wire edges
+            loose_verts = [v for v in bm.verts if not v.link_faces]
+            if loose_verts:
+                bmesh.ops.delete(bm, geom=loose_verts, context='VERTS')
+
+            bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+
+            for poly in bm.faces:
+                poly.smooth = True
+            for edge in bm.edges:
+                if len(edge.link_faces) == 2:
+                    f0, f1 = edge.link_faces
+                    edge.smooth = f0.normal.angle(f1.normal, 0.0) <= angle
+                else:
+                    edge.smooth = False
+
+            bm.to_mesh(mesh)
+            bm.free()
+            mesh.update()
+
+        self.report(
+            {'INFO'},
+            f"Cleaned {len(selected_meshes)} mesh(es), merged {merged_total} duplicate vertex/vertices.",
+        )
+        return {'FINISHED'}
+
+
+class ROBLOX_OT_origin_bottom(Operator):
+    """Set each selected mesh's origin to its world-space bounding-box bottom center"""
+
+    bl_idname = "roblox_atlas.origin_bottom"
+    bl_label = "Origin to Bottom Center"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return any(obj.type == 'MESH' for obj in context.selected_objects)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        if context.active_object and context.active_object.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        selected_meshes = [o for o in context.selected_objects if o.type == 'MESH']
+        prev_cursor = context.scene.cursor.location.copy()
+        prev_selected = list(context.selected_objects)
+        prev_active = context.view_layer.objects.active
+
+        try:
+            for obj in selected_meshes:
+                if not obj.data.vertices:
+                    continue
+                world_pts = [obj.matrix_world @ Vector(corner) for corner in obj.bound_box]
+                min_x = min(p.x for p in world_pts)
+                max_x = max(p.x for p in world_pts)
+                min_y = min(p.y for p in world_pts)
+                max_y = max(p.y for p in world_pts)
+                min_z = min(p.z for p in world_pts)
+
+                context.scene.cursor.location = Vector((
+                    (min_x + max_x) * 0.5,
+                    (min_y + max_y) * 0.5,
+                    min_z,
+                ))
+                bpy.ops.object.select_all(action='DESELECT')
+                obj.select_set(True)
+                context.view_layer.objects.active = obj
+                bpy.ops.object.origin_set(type='ORIGIN_CURSOR')
+        finally:
+            context.scene.cursor.location = prev_cursor
+            bpy.ops.object.select_all(action='DESELECT')
+            for obj in prev_selected:
+                if obj.name in bpy.data.objects:
+                    obj.select_set(True)
+            if prev_active and prev_active.name in bpy.data.objects:
+                context.view_layer.objects.active = prev_active
+
+        self.report({'INFO'}, f"Set bottom-center origin on {len(selected_meshes)} mesh(es).")
+        return {'FINISHED'}
+
+
+class ROBLOX_OT_split_loose(Operator):
+    """Separate disconnected mesh parts into individual objects with centered origins"""
+
+    bl_idname = "roblox_atlas.split_loose"
+    bl_label = "Split Loose Parts"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return any(obj.type == 'MESH' and len(obj.data.polygons) > 0 for obj in context.selected_objects)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        if context.active_object and context.active_object.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        bpy.ops.mesh.separate(type='LOOSE')
+        bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY', center='BOUNDS')
+        parts = [o for o in context.selected_objects if o.type == 'MESH']
+        self.report({'INFO'}, f"Separated into {len(parts)} loose MeshPart object(s).")
+        return {'FINISHED'}
+
+
+class ROBLOX_OT_decimate_20k(Operator):
+    """Decimate selected meshes over 20,000 triangles down to ~19,500 tris for Roblox"""
+
+    bl_idname = "roblox_atlas.decimate_20k"
+    bl_label = "Fit Under 20k Tris"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return any(
+            obj.type == 'MESH' and sum(len(p.vertices) - 2 for p in obj.data.polygons) > 20000
+            for obj in context.selected_objects
+        )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        if context.active_object and context.active_object.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        target_tris = 19500
+        decimated = 0
+        prev_selected = list(context.selected_objects)
+        prev_active = context.view_layer.objects.active
+
+        try:
+            for obj in prev_selected:
+                if obj.type != 'MESH':
+                    continue
+                tri_count = sum(len(p.vertices) - 2 for p in obj.data.polygons)
+                if tri_count <= 20000:
+                    continue
+
+                ratio = max(0.01, min(1.0, target_tris / tri_count))
+                mod = obj.modifiers.new(name="__RobloxDecimate20k", type='DECIMATE')
+                mod.decimate_type = 'COLLAPSE'
+                mod.ratio = ratio
+
+                bpy.ops.object.select_all(action='DESELECT')
+                obj.select_set(True)
+                context.view_layer.objects.active = obj
+                bpy.ops.object.modifier_apply(modifier=mod.name)
+                decimated += 1
+        finally:
+            bpy.ops.object.select_all(action='DESELECT')
+            for obj in prev_selected:
+                if obj.name in bpy.data.objects:
+                    obj.select_set(True)
+            if prev_active and prev_active.name in bpy.data.objects:
+                context.view_layer.objects.active = prev_active
+
+        self.report({'INFO'}, f"Decimated {decimated} mesh(es) to fit under 20,000 triangles.")
+        return {'FINISHED'}
+
+
 # ---------------------------------------------------------------------------
 # UI Panel
 # ---------------------------------------------------------------------------
@@ -1130,6 +1543,7 @@ class ROBLOX_PT_material_atlas_panel(Panel):
         col.prop(settings, "generate_pbr_maps")
         col.prop(settings, "combine_selected_meshes")
         col.prop(settings, "save_external_copy")
+        col.prop(settings, "smart_uv_solid")
 
         ao_box = layout.box()
         ao_box.prop(settings, "apply_ao")
@@ -1138,6 +1552,9 @@ class ROBLOX_PT_material_atlas_panel(Panel):
             ao_col.prop(settings, "ao_strength")
             ao_col.prop(settings, "ao_distance")
             ao_col.prop(settings, "ao_samples")
+        ao_box.prop(settings, "edge_highlight")
+        if settings.edge_highlight > 0.0:
+            ao_box.prop(settings, "edge_radius")
 
         layout.separator()
 
@@ -1160,6 +1577,33 @@ class ROBLOX_PT_material_atlas_panel(Panel):
         export_row.operator("roblox_atlas.export_fbx", icon='FILE_3D')
 
 
+class ROBLOX_PT_hardsurface_tools_panel(Panel):
+    """Collapsible subpanel for Roblox & Hard-Surface mesh preparation tools"""
+
+    bl_label = "Roblox & Hard-Surface Tools"
+    bl_idname = "ROBLOX_PT_hardsurface_tools_panel"
+    bl_parent_id = "ROBLOX_PT_material_atlas_panel"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "Atlas"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context: bpy.types.Context) -> None:
+        layout = self.layout
+        settings = context.scene.roblox_atlas_settings
+
+        col = layout.column(align=True)
+        col.prop(settings, "auto_smooth_angle")
+        col.operator("roblox_atlas.prep_mesh", icon='MOD_SMOOTH')
+
+        layout.separator()
+
+        col2 = layout.column(align=True)
+        col2.operator("roblox_atlas.origin_bottom", icon='OBJECT_ORIGIN')
+        col2.operator("roblox_atlas.split_loose", icon='MOD_EXPLODE')
+        col2.operator("roblox_atlas.decimate_20k", icon='MOD_DECIM')
+
+
 # ---------------------------------------------------------------------------
 # Registration
 # ---------------------------------------------------------------------------
@@ -1169,7 +1613,12 @@ CLASSES = (
     ROBLOX_OT_generate_material_atlas,
     ROBLOX_OT_restore_original,
     ROBLOX_OT_export_fbx,
+    ROBLOX_OT_prep_mesh,
+    ROBLOX_OT_origin_bottom,
+    ROBLOX_OT_split_loose,
+    ROBLOX_OT_decimate_20k,
     ROBLOX_PT_material_atlas_panel,
+    ROBLOX_PT_hardsurface_tools_panel,
 )
 
 
