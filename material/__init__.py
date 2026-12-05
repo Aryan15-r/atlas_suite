@@ -9,6 +9,7 @@ import gpu
 import numpy as np
 from mathutils import Matrix
 from bpy.props import (
+    IntProperty,
     FloatProperty,
     BoolProperty,
     StringProperty,
@@ -333,6 +334,107 @@ def generate_atlas_textures(
         result["metallic"] = metal_img
 
     return result
+
+
+def bake_ambient_occlusion_into_albedo(
+    context: bpy.types.Context,
+    target_objs: list[bpy.types.Object],
+    albedo_img: bpy.types.Image,
+    resolution: int,
+    ao_strength: float,
+    ao_distance: float,
+    ao_samples: int,
+) -> None:
+    """
+    Bake Ambient Occlusion for `target_objs` using Cycles and multiply it into
+    `albedo_img` so low-poly edges and crevices stand out in Roblox.
+    """
+    if not target_objs or ao_strength <= 0.0:
+        return
+
+    ao_img = create_fresh_image("__RobloxAtlas_AO_Temp", resolution, is_data=True)
+    ao_mat = bpy.data.materials.new(name="__RobloxAtlas_AO_BakeMat")
+    ao_mat.use_nodes = True
+    nodes = ao_mat.node_tree.nodes
+    links = ao_mat.node_tree.links
+    nodes.clear()
+
+    out_node = nodes.new(type="ShaderNodeOutputMaterial")
+    out_node.location = (300, 0)
+
+    emit_node = nodes.new(type="ShaderNodeEmission")
+    emit_node.location = (100, 0)
+    links.new(emit_node.outputs["Emission"], out_node.inputs["Surface"])
+
+    ao_node = nodes.new(type="ShaderNodeAmbientOcclusion")
+    ao_node.location = (-150, 0)
+    ao_node.samples = ao_samples
+    ao_node.inputs["Distance"].default_value = ao_distance
+    links.new(ao_node.outputs["AO"], emit_node.inputs["Color"])
+
+    target_tex = nodes.new(type="ShaderNodeTexImage")
+    target_tex.location = (-150, -220)
+    target_tex.image = ao_img
+    nodes.active = target_tex
+    target_tex.select = True
+
+    scene = context.scene
+    prev_engine = scene.render.engine
+    prev_samples = scene.cycles.samples if hasattr(scene, "cycles") else None
+    prev_selected = list(context.selected_objects)
+    prev_active = context.view_layer.objects.active
+
+    try:
+        for obj in target_objs:
+            obj.data.materials.clear()
+            obj.data.materials.append(ao_mat)
+            for poly in obj.data.polygons:
+                poly.material_index = 0
+
+        bpy.ops.object.select_all(action='DESELECT')
+        for obj in target_objs:
+            obj.select_set(True)
+        context.view_layer.objects.active = target_objs[0]
+
+        scene.render.engine = 'CYCLES'
+        scene.cycles.samples = 1
+        bpy.ops.object.bake(
+            type='EMIT',
+            use_clear=True,
+            margin=2,
+            use_selected_to_active=False,
+        )
+
+        total_floats = resolution * resolution * 4
+        ao_buf = np.empty(total_floats, dtype=np.float32)
+        ao_img.pixels.foreach_get(ao_buf)
+        ao_arr = ao_buf.reshape((resolution, resolution, 4))
+
+        albedo_buf = np.empty(total_floats, dtype=np.float32)
+        albedo_img.pixels.foreach_get(albedo_buf)
+        albedo_arr = albedo_buf.reshape((resolution, resolution, 4))
+
+        # Multiply albedo by AO tinted by strength: albedo * lerp(1.0, ao, strength)
+        ao_factor = 1.0 - ao_strength + ao_strength * ao_arr[:, :, :3]
+        albedo_arr[:, :, :3] = np.clip(albedo_arr[:, :, :3] * ao_factor, 0.0, 1.0)
+
+        albedo_img.pixels.foreach_set(albedo_arr.ravel())
+        albedo_img.update()
+        albedo_img.pack()
+    finally:
+        scene.render.engine = prev_engine
+        if prev_samples is not None and hasattr(scene, "cycles"):
+            scene.cycles.samples = prev_samples
+
+        bpy.ops.object.select_all(action='DESELECT')
+        for obj in prev_selected:
+            if obj.name in bpy.data.objects:
+                obj.select_set(True)
+        if prev_active and prev_active.name in bpy.data.objects:
+            context.view_layer.objects.active = prev_active
+
+        bpy.data.materials.remove(ao_mat, do_unlink=True)
+        bpy.data.images.remove(ao_img, do_unlink=True)
 
 
 # ---------------------------------------------------------------------------
@@ -673,6 +775,37 @@ class RobloxAtlasSettings(PropertyGroup):
         subtype='FILE_PATH',
     )
 
+    apply_ao: BoolProperty(
+        name="Apply Ambient Occlusion",
+        description="Bake Ambient Occlusion and multiply it into the final atlas image to accentuate low-poly edges",
+        default=False,
+    )
+
+    ao_strength: FloatProperty(
+        name="AO Strength",
+        description="How strongly Ambient Occlusion darkens crevices and edges",
+        default=0.8,
+        min=0.0,
+        max=1.0,
+        subtype='FACTOR',
+    )
+
+    ao_distance: FloatProperty(
+        name="AO Distance",
+        description="Maximum ray distance for Ambient Occlusion (smaller = tighter edge crevices)",
+        default=0.5,
+        min=0.01,
+        max=10.0,
+    )
+
+    ao_samples: IntProperty(
+        name="AO Samples",
+        description="Cycles samples for Ambient Occlusion baking",
+        default=16,
+        min=4,
+        max=128,
+    )
+
 
 # ---------------------------------------------------------------------------
 # Operators
@@ -790,14 +923,6 @@ class ROBLOX_OT_generate_material_atlas(Operator):
             padding_ratio=settings.uv_padding,
         )
 
-        if settings.save_external_copy and bpy.data.filepath:
-            blend_dir = os.path.dirname(bpy.data.filepath)
-            for img in textures.values():
-                png_path = os.path.join(blend_dir, f"{img.name}.png")
-                img.filepath_raw = png_path
-                img.file_format = 'PNG'
-                img.save()
-
         atlas_mat_name = f"{base_atlas_name}_Mat"
         for obj in target_objs:
             mesh = obj.data
@@ -828,7 +953,27 @@ class ROBLOX_OT_generate_material_atlas(Operator):
             bm.free()
             mesh.update()
 
+        if settings.apply_ao:
+            bake_ambient_occlusion_into_albedo(
+                context=context,
+                target_objs=target_objs,
+                albedo_img=textures["albedo"],
+                resolution=resolution,
+                ao_strength=settings.ao_strength,
+                ao_distance=settings.ao_distance,
+                ao_samples=settings.ao_samples,
+            )
+
+        for obj in target_objs:
             assign_atlas_material(obj, atlas_mat_name, textures)
+
+        if settings.save_external_copy and bpy.data.filepath:
+            blend_dir = os.path.dirname(bpy.data.filepath)
+            for img in textures.values():
+                png_path = os.path.join(blend_dir, f"{img.name}.png")
+                img.filepath_raw = png_path
+                img.file_format = 'PNG'
+                img.save()
 
         self.report(
             {'INFO'},
@@ -985,6 +1130,14 @@ class ROBLOX_PT_material_atlas_panel(Panel):
         col.prop(settings, "generate_pbr_maps")
         col.prop(settings, "combine_selected_meshes")
         col.prop(settings, "save_external_copy")
+
+        ao_box = layout.box()
+        ao_box.prop(settings, "apply_ao")
+        if settings.apply_ao:
+            ao_col = ao_box.column(align=True)
+            ao_col.prop(settings, "ao_strength")
+            ao_col.prop(settings, "ao_distance")
+            ao_col.prop(settings, "ao_samples")
 
         layout.separator()
 
