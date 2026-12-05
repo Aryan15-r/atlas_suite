@@ -174,7 +174,12 @@ def render_text_bitmap(text: str, width: int, height: int, text_color: tuple[flo
     return list(buffer)
 
 
-def create_fresh_image(name: str, resolution: int, is_data: bool = False) -> bpy.types.Image:
+def create_fresh_image(
+    name: str,
+    resolution: int,
+    is_data: bool = False,
+    float_buffer: bool = False,
+) -> bpy.types.Image:
     """
     Safely replace any existing packed image datablock with a fresh unpacked
     image so Blender never corrupts or blanks out the pixel buffer on re-runs.
@@ -190,7 +195,7 @@ def create_fresh_image(name: str, resolution: int, is_data: bool = False) -> bpy
         width=resolution,
         height=resolution,
         alpha=False,
-        float_buffer=False,
+        float_buffer=float_buffer,
     )
     img.colorspace_settings.name = 'Non-Color' if is_data else 'sRGB'
     return img
@@ -352,7 +357,9 @@ def bake_ambient_occlusion_into_albedo(
     if not target_objs or ao_strength <= 0.0:
         return
 
-    ao_img = create_fresh_image("__RobloxAtlas_AO_Temp", resolution, is_data=True)
+    ao_img = create_fresh_image(
+        "__RobloxAtlas_AO_Temp", resolution, is_data=True, float_buffer=True
+    )
     ao_mat = bpy.data.materials.new(name="__RobloxAtlas_AO_BakeMat")
     ao_mat.use_nodes = True
     nodes = ao_mat.node_tree.nodes
@@ -381,6 +388,7 @@ def bake_ambient_occlusion_into_albedo(
     scene = context.scene
     prev_engine = scene.render.engine
     prev_samples = scene.cycles.samples if hasattr(scene, "cycles") else None
+    prev_denoise = scene.cycles.use_denoising if hasattr(scene, "cycles") else None
     prev_selected = list(context.selected_objects)
     prev_active = context.view_layer.objects.active
 
@@ -398,10 +406,13 @@ def bake_ambient_occlusion_into_albedo(
 
         scene.render.engine = 'CYCLES'
         scene.cycles.samples = 1
+        if hasattr(scene.cycles, "use_denoising"):
+            scene.cycles.use_denoising = True
+        bake_margin = max(1, min(8, int(resolution * 0.005)))
         bpy.ops.object.bake(
             type='EMIT',
             use_clear=True,
-            margin=2,
+            margin=bake_margin,
             use_selected_to_active=False,
         )
 
@@ -425,6 +436,8 @@ def bake_ambient_occlusion_into_albedo(
         scene.render.engine = prev_engine
         if prev_samples is not None and hasattr(scene, "cycles"):
             scene.cycles.samples = prev_samples
+        if prev_denoise is not None and hasattr(scene, "cycles"):
+            scene.cycles.use_denoising = prev_denoise
 
         bpy.ops.object.select_all(action='DESELECT')
         for obj in prev_selected:
@@ -435,6 +448,64 @@ def bake_ambient_occlusion_into_albedo(
 
         bpy.data.materials.remove(ao_mat, do_unlink=True)
         bpy.data.images.remove(ao_img, do_unlink=True)
+
+
+def smart_uv_unwrap_solid_faces(
+    context: bpy.types.Context,
+    target_objs: list[bpy.types.Object],
+    region_lookup: dict[str, dict],
+) -> None:
+    """
+    Smart UV Project faces assigned to solid-color materials so their UVs are
+    non-overlapping and proportional before AO baking, while leaving
+    image-textured/gradient UVs untouched.
+    """
+    prev_selected = list(context.selected_objects)
+    prev_active = context.view_layer.objects.active
+
+    try:
+        for obj in target_objs:
+            if not obj.data.uv_layers:
+                obj.data.uv_layers.new(name="UVMap")
+
+            bpy.ops.object.select_all(action='DESELECT')
+            obj.select_set(True)
+            context.view_layer.objects.active = obj
+
+            bpy.ops.object.mode_set(mode='EDIT')
+            bm = bmesh.from_edit_mesh(obj.data)
+            bm.faces.ensure_lookup_table()
+
+            has_solid = False
+            for face in bm.faces:
+                s_idx = face.material_index
+                slot = obj.material_slots[s_idx] if s_idx < len(obj.material_slots) else None
+                mat = slot.material if slot else None
+                mat_key = mat.name if mat else f"__EmptySlot_{s_idx}"
+                reg = region_lookup.get(mat_key)
+                is_solid = reg is not None and reg.get("image") is None
+                face.select_set(is_solid)
+                if is_solid:
+                    has_solid = True
+
+            bmesh.update_edit_mesh(obj.data)
+            if has_solid:
+                bpy.ops.uv.smart_project(
+                    angle_limit=math.radians(66.0),
+                    island_margin=0.02,
+                    correct_aspect=True,
+                    scale_to_bounds=False,
+                )
+            bpy.ops.object.mode_set(mode='OBJECT')
+    finally:
+        if context.active_object and context.active_object.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        bpy.ops.object.select_all(action='DESELECT')
+        for obj in prev_selected:
+            if obj.name in bpy.data.objects:
+                obj.select_set(True)
+        if prev_active and prev_active.name in bpy.data.objects:
+            context.view_layer.objects.active = prev_active
 
 
 # ---------------------------------------------------------------------------
@@ -801,9 +872,15 @@ class RobloxAtlasSettings(PropertyGroup):
     ao_samples: IntProperty(
         name="AO Samples",
         description="Cycles samples for Ambient Occlusion baking",
-        default=16,
+        default=32,
         min=4,
-        max=128,
+        max=256,
+    )
+
+    smart_uv_solid: BoolProperty(
+        name="Smart UV Unwrap Solid Materials",
+        description="Automatically Smart UV Project solid-color faces before baking AO so UVs don't overlap or stretch (gradient/image UVs are kept intact)",
+        default=True,
     )
 
 
@@ -922,6 +999,9 @@ class ROBLOX_OT_generate_material_atlas(Operator):
             generate_pbr=settings.generate_pbr_maps,
             padding_ratio=settings.uv_padding,
         )
+
+        if settings.apply_ao and settings.smart_uv_solid:
+            smart_uv_unwrap_solid_faces(context, target_objs, region_lookup)
 
         atlas_mat_name = f"{base_atlas_name}_Mat"
         for obj in target_objs:
@@ -1135,6 +1215,7 @@ class ROBLOX_PT_material_atlas_panel(Panel):
         ao_box.prop(settings, "apply_ao")
         if settings.apply_ao:
             ao_col = ao_box.column(align=True)
+            ao_col.prop(settings, "smart_uv_solid")
             ao_col.prop(settings, "ao_strength")
             ao_col.prop(settings, "ao_distance")
             ao_col.prop(settings, "ao_samples")
