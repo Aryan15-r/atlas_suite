@@ -1,0 +1,29 @@
+schema_version = "1.0.0"
+
+id = "atlas_suite"
+version = "1.0.0"
+name = "Atlas Suite (Material & Gradient)"
+tagline = "Bake PBR material atlases, color-ramp gradient atlases, and remap UVs for Roblox & game engines"
+maintainer = "CTS & Aryan"
+type = "add-on"
+
+blender_version_min = "5.0.0"
+
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+
+tags = ["UV", "Material", "Import-Export"]
+
+[permissions]
+files = "Save generated PNG texture atlases and export FBX files to disk"
+
+[build]
+paths_exclude_pattern = [
+  "__pycache__/",
+  "/.git/",
+  "/.github/",
+  "/*.zip",
+  "/.DS_Store",
+  "/README.md",
+]
