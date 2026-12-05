@@ -29,10 +29,11 @@ Located in the collapsible **Roblox & Hard-Surface Tools** subpanel:
 
 ## Installation
 
-1. In Blender 5.0+, go to **Edit > Preferences > Get Extensions**.
-2. Click the top-right dropdown arrow (`⌄`) and choose **Install from Disk...**.
-3. Select `atlas_suite-1.0.0.zip` (do not extract it first). If updating an existing install, restart Blender afterward.
-4. Press `N` in the **3D Viewport** and switch to the **Atlas** tab.
+1. Install the `atlas_suite-x.x.x.zip` (latest version) from the [release page](https://github.com/Aryan15-r/atlas_suite/releases).
+2. In Blender 5.0+, go to **Edit > Preferences > Get Extensions**.
+3. Click the top-right dropdown arrow (`⌄`) and choose **Install from Disk...**.
+4. Select `atlas_suite-x.x.x.zip` (do not extract it first). If updating an existing install, restart Blender afterward.
+5. Press `N` in the **3D Viewport** and switch to the **Atlas** tab.
 
 ## Automated Release Packaging
 
