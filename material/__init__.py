@@ -317,20 +317,17 @@ def generate_atlas_textures(
     albedo_img = create_fresh_image(f"{base_name}_Albedo", resolution, is_data=False)
     albedo_img.pixels.foreach_set(color_arr.ravel())
     albedo_img.update()
-    albedo_img.pack()
     result["albedo"] = albedo_img
 
     if generate_pbr:
         rough_img = create_fresh_image(f"{base_name}_Roughness", resolution, is_data=True)
         rough_img.pixels.foreach_set(rough_arr.ravel())
         rough_img.update()
-        rough_img.pack()
         result["roughness"] = rough_img
 
         metal_img = create_fresh_image(f"{base_name}_Metallic", resolution, is_data=True)
         metal_img.pixels.foreach_set(metal_arr.ravel())
         metal_img.update()
-        metal_img.pack()
         result["metallic"] = metal_img
 
     return result
@@ -437,67 +434,347 @@ def bake_ambient_occlusion_into_albedo(
         bpy.data.images.remove(ao_img, do_unlink=True)
 
 
-def bake_edge_highlight_into_albedo(
-    context: bpy.types.Context,
+def bake_angle_shading_into_albedo(
     target_objs: list[bpy.types.Object],
     albedo_img: bpy.types.Image,
     resolution: int,
-    edge_strength: float,
-    edge_radius: float = 0.02,
+    slope_strength: float,
+    dir_strength: float,
 ) -> None:
     """
-    Bake convex hard-surface edge highlights via Cycles ShaderNodeBevel and
-    screen-blend them into `albedo_img` so low-poly edges pop cleanly.
+    Apply clean, noise-free per-face shading to `albedo_img` based on each
+    face's world-space elevation angle from 0 deg (flat) and 90 deg (vertical),
+    plus optional top-vs-side directional contrast for low-poly readability.
     """
-    if not target_objs or edge_strength <= 0.0:
+    if not target_objs or (slope_strength <= 0.0 and dir_strength <= 0.0):
         return
 
-    edge_img = create_fresh_image("__RobloxAtlas_Edge_Temp", resolution, is_data=True)
-    edge_mat = bpy.data.materials.new(name="__RobloxAtlas_Edge_BakeMat")
-    edge_mat.use_nodes = True
-    nodes = edge_mat.node_tree.nodes
-    links = edge_mat.node_tree.links
+    shade_mask = np.ones((resolution, resolution), dtype=np.float32)
+    painted = np.zeros((resolution, resolution), dtype=bool)
+
+    for obj in target_objs:
+        mesh = obj.data
+        bm = bmesh.new()
+        bm.from_mesh(mesh)
+        bm.faces.ensure_lookup_table()
+
+        uv_layer = bm.loops.layers.uv.active
+        if uv_layer is None:
+            bm.free()
+            continue
+
+        normal_mat = obj.matrix_world.to_3x3().inverted_safe().transposed()
+
+        for face in bm.faces:
+            if len(face.loops) < 3:
+                continue
+
+            wn = (normal_mat @ face.normal).normalized()
+            nz = max(-1.0, min(1.0, float(wn.z)))
+            abs_nz = abs(nz)
+
+            # Peaks at 1.0 for 45-degree slopes; 0.0 for flat (0 deg) and vertical (90 deg)
+            slope_factor = 2.0 * abs_nz * math.sqrt(max(0.0, 1.0 - abs_nz * abs_nz))
+            # Directional factor: 0.0 for top (+Z), 0.5 for vertical walls, 1.0 for underside (-Z)
+            dir_factor = 0.5 * (1.0 - nz)
+
+            face_shade = 1.0 - (slope_strength * slope_factor) - (dir_strength * dir_factor)
+            face_shade = max(0.15, min(1.25, face_shade))
+
+            l0 = face.loops[0]
+            for i in range(1, len(face.loops) - 1):
+                l1 = face.loops[i]
+                l2 = face.loops[i + 1]
+
+                p0x = l0[uv_layer].uv.x * resolution
+                p0y = l0[uv_layer].uv.y * resolution
+                p1x = l1[uv_layer].uv.x * resolution
+                p1y = l1[uv_layer].uv.y * resolution
+                p2x = l2[uv_layer].uv.x * resolution
+                p2y = l2[uv_layer].uv.y * resolution
+
+                denom = (p1y - p2y) * (p0x - p2x) + (p2x - p1x) * (p0y - p2y)
+                if abs(denom) < 1e-8:
+                    continue
+
+                x_min = max(0, int(math.floor(min(p0x, p1x, p2x))))
+                x_max = min(resolution - 1, int(math.ceil(max(p0x, p1x, p2x))))
+                y_min = max(0, int(math.floor(min(p0y, p1y, p2y))))
+                y_max = min(resolution - 1, int(math.ceil(max(p0y, p1y, p2y))))
+                if x_min > x_max or y_min > y_max:
+                    continue
+
+                xs = np.arange(x_min, x_max + 1, dtype=np.float32) + 0.5
+                ys = np.arange(y_min, y_max + 1, dtype=np.float32) + 0.5
+                gx, gy = np.meshgrid(xs, ys)
+
+                b0 = ((p1y - p2y) * (gx - p2x) + (p2x - p1x) * (gy - p2y)) / denom
+                b1 = ((p2y - p0y) * (gx - p2x) + (p0x - p2x) * (gy - p2y)) / denom
+                b2 = 1.0 - b0 - b1
+
+                inside = (b0 >= -1e-4) & (b1 >= -1e-4) & (b2 >= -1e-4)
+                if np.any(inside):
+                    sub = shade_mask[y_min:y_max + 1, x_min:x_max + 1]
+                    sub_p = painted[y_min:y_max + 1, x_min:x_max + 1]
+                    shade_mask[y_min:y_max + 1, x_min:x_max + 1] = np.where(inside, face_shade, sub)
+                    painted[y_min:y_max + 1, x_min:x_max + 1] = sub_p | inside
+
+        bm.free()
+
+    # Dilate painted face shades 2px into unpainted margin pixels to prevent
+    # linear-filtering seams/waves along angled UV island edges.
+    for _ in range(2):
+        unpainted = ~painted
+        if not np.any(unpainted):
+            break
+        new_mask = shade_mask.copy()
+        new_painted = painted.copy()
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            src_y0 = max(0, -dy)
+            src_y1 = resolution - max(0, dy)
+            src_x0 = max(0, -dx)
+            src_x1 = resolution - max(0, dx)
+            dst_y0 = max(0, dy)
+            dst_y1 = resolution - max(0, -dy)
+            dst_x0 = max(0, dx)
+            dst_x1 = resolution - max(0, -dx)
+
+            take = (~new_painted[dst_y0:dst_y1, dst_x0:dst_x1]) & painted[src_y0:src_y1, src_x0:src_x1]
+            new_mask[dst_y0:dst_y1, dst_x0:dst_x1] = np.where(
+                take, shade_mask[src_y0:src_y1, src_x0:src_x1], new_mask[dst_y0:dst_y1, dst_x0:dst_x1]
+            )
+            new_painted[dst_y0:dst_y1, dst_x0:dst_x1] |= take
+        shade_mask = new_mask
+        painted = new_painted
+
+    total_floats = resolution * resolution * 4
+    albedo_buf = np.empty(total_floats, dtype=np.float32)
+    albedo_img.pixels.foreach_get(albedo_buf)
+    albedo_arr = albedo_buf.reshape((resolution, resolution, 4))
+    albedo_arr[:, :, :3] = np.clip(albedo_arr[:, :, :3] * shade_mask[:, :, None], 0.0, 1.0)
+
+    albedo_img.pixels.foreach_set(albedo_arr.ravel())
+    albedo_img.update()
+
+
+def bake_normal_shadow_into_albedo(
+    target_objs: list[bpy.types.Object],
+    albedo_img: bpy.types.Image,
+    resolution: int,
+    shadow_strength: float,
+    dir_strength: float,
+) -> None:
+    """
+    Use each mesh's face/vertex normals against a clean directional light
+    (plus optional top-vs-side contrast) to draw noise-free shadows directly
+    into `albedo_img`—keeping a single Albedo texture and single material.
+    """
+    if not target_objs or (shadow_strength <= 0.0 and dir_strength <= 0.0):
+        return
+
+    shade_mask = np.ones((resolution, resolution), dtype=np.float32)
+    painted = np.zeros((resolution, resolution), dtype=bool)
+    light_dir = np.array([0.45, -0.55, 0.70], dtype=np.float32)
+    light_dir /= np.linalg.norm(light_dir)
+
+    for obj in target_objs:
+        mesh = obj.data
+        bm = bmesh.new()
+        bm.from_mesh(mesh)
+        bm.faces.ensure_lookup_table()
+        bm.verts.ensure_lookup_table()
+
+        uv_layer = bm.loops.layers.uv.active
+        if uv_layer is None:
+            bm.free()
+            continue
+
+        normal_mat = obj.matrix_world.to_3x3().inverted_safe().transposed()
+
+        for face in bm.faces:
+            if len(face.loops) < 3:
+                continue
+
+            fn_world = np.array((normal_mat @ face.normal).normalized(), dtype=np.float32)
+
+            l0 = face.loops[0]
+            for i in range(1, len(face.loops) - 1):
+                l1 = face.loops[i]
+                l2 = face.loops[i + 1]
+
+                p0x = l0[uv_layer].uv.x * resolution
+                p0y = l0[uv_layer].uv.y * resolution
+                p1x = l1[uv_layer].uv.x * resolution
+                p1y = l1[uv_layer].uv.y * resolution
+                p2x = l2[uv_layer].uv.x * resolution
+                p2y = l2[uv_layer].uv.y * resolution
+
+                denom = (p1y - p2y) * (p0x - p2x) + (p2x - p1x) * (p0y - p2y)
+                if abs(denom) < 1e-8:
+                    continue
+
+                x_min = max(0, int(math.floor(min(p0x, p1x, p2x))))
+                x_max = min(resolution - 1, int(math.ceil(max(p0x, p1x, p2x))))
+                y_min = max(0, int(math.floor(min(p0y, p1y, p2y))))
+                y_max = min(resolution - 1, int(math.ceil(max(p0y, p1y, p2y))))
+                if x_min > x_max or y_min > y_max:
+                    continue
+
+                xs = np.arange(x_min, x_max + 1, dtype=np.float32) + 0.5
+                ys = np.arange(y_min, y_max + 1, dtype=np.float32) + 0.5
+                gx, gy = np.meshgrid(xs, ys)
+
+                b0 = ((p1y - p2y) * (gx - p2x) + (p2x - p1x) * (gy - p2y)) / denom
+                b1 = ((p2y - p0y) * (gx - p2x) + (p0x - p2x) * (gy - p2y)) / denom
+                b2 = 1.0 - b0 - b1
+
+                inside = (b0 >= -1e-4) & (b1 >= -1e-4) & (b2 >= -1e-4)
+                if not np.any(inside):
+                    continue
+
+                if face.smooth:
+                    vn0 = np.array((normal_mat @ l0.vert.normal).normalized(), dtype=np.float32)
+                    vn1 = np.array((normal_mat @ l1.vert.normal).normalized(), dtype=np.float32)
+                    vn2 = np.array((normal_mat @ l2.vert.normal).normalized(), dtype=np.float32)
+                    cb0 = np.clip(b0, 0.0, 1.0)
+                    cb1 = np.clip(b1, 0.0, 1.0)
+                    cb2 = np.clip(b2, 0.0, 1.0)
+                    n_px = cb0[..., None] * vn0 + cb1[..., None] * vn1 + cb2[..., None] * vn2
+                    n_len = np.maximum(np.linalg.norm(n_px, axis=-1, keepdims=True), 1e-6)
+                    n_px = n_px / n_len
+                    ndotl = np.sum(n_px * light_dir, axis=-1)
+                    nz = np.clip(n_px[..., 2], -1.0, 1.0)
+                else:
+                    ndotl = float(np.dot(fn_world, light_dir))
+                    nz = float(np.clip(fn_world[2], -1.0, 1.0))
+
+                lit = 0.5 * (ndotl + 1.0)
+                dir_factor = 0.5 * (1.0 - nz)
+                tri_shade = np.clip(
+                    1.0 - shadow_strength * (1.0 - lit) - dir_strength * dir_factor,
+                    0.15,
+                    1.2,
+                )
+
+                sub = shade_mask[y_min:y_max + 1, x_min:x_max + 1]
+                sub_p = painted[y_min:y_max + 1, x_min:x_max + 1]
+                shade_mask[y_min:y_max + 1, x_min:x_max + 1] = np.where(inside, tri_shade, sub)
+                painted[y_min:y_max + 1, x_min:x_max + 1] = sub_p | inside
+
+        bm.free()
+
+    # 2px dilation into unpainted pixels to prevent linear-filtering seams
+    for _ in range(2):
+        if not np.any(~painted):
+            break
+        new_mask = shade_mask.copy()
+        new_painted = painted.copy()
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            src_y0, src_y1 = max(0, -dy), resolution - max(0, dy)
+            src_x0, src_x1 = max(0, -dx), resolution - max(0, dx)
+            dst_y0, dst_y1 = max(0, dy), resolution - max(0, -dy)
+            dst_x0, dst_x1 = max(0, dx), resolution - max(0, -dx)
+
+            take = (~new_painted[dst_y0:dst_y1, dst_x0:dst_x1]) & painted[src_y0:src_y1, src_x0:src_x1]
+            new_mask[dst_y0:dst_y1, dst_x0:dst_x1] = np.where(
+                take, shade_mask[src_y0:src_y1, src_x0:src_x1], new_mask[dst_y0:dst_y1, dst_x0:dst_x1]
+            )
+            new_painted[dst_y0:dst_y1, dst_x0:dst_x1] |= take
+        shade_mask = new_mask
+        painted = new_painted
+
+    total_floats = resolution * resolution * 4
+    albedo_buf = np.empty(total_floats, dtype=np.float32)
+    albedo_img.pixels.foreach_get(albedo_buf)
+    albedo_arr = albedo_buf.reshape((resolution, resolution, 4))
+    albedo_arr[:, :, :3] = np.clip(albedo_arr[:, :, :3] * shade_mask[:, :, None], 0.0, 1.0)
+
+    albedo_img.pixels.foreach_set(albedo_arr.ravel())
+    albedo_img.update()
+
+
+def bake_scifi_surface_detail(
+    context: bpy.types.Context,
+    target_objs: list[bpy.types.Object],
+    textures: dict[str, bpy.types.Image],
+    resolution: int,
+    strength: float,
+    speck_amount: float,
+    scale: float,
+    metalness_floor: float,
+) -> None:
+    """
+    Bake seamless 3D procedural sci-fi painted-metal detail (soft mottling,
+    fine grain, and sparse light-gray/white micro-specks) into Albedo and
+    optional PBR Roughness/Metallic maps for clean GAR-style sci-fi assets.
+    """
+    if not target_objs or (strength <= 0.0 and speck_amount <= 0.0):
+        return
+
+    scifi_img = create_fresh_image("__RobloxAtlas_SciFi_Temp", resolution, is_data=True)
+    scifi_mat = bpy.data.materials.new(name="__RobloxAtlas_SciFi_BakeMat")
+    scifi_mat.use_nodes = True
+    nodes = scifi_mat.node_tree.nodes
+    links = scifi_mat.node_tree.links
     nodes.clear()
 
     out_node = nodes.new(type="ShaderNodeOutputMaterial")
-    out_node.location = (550, 0)
+    out_node.location = (620, 0)
 
     emit_node = nodes.new(type="ShaderNodeEmission")
-    emit_node.location = (350, 0)
+    emit_node.location = (440, 0)
     links.new(emit_node.outputs["Emission"], out_node.inputs["Surface"])
 
-    # edge_mask = clamp((1.0 - dot(Bevel.Normal, Geometry.Normal)) * 4.0, 0, 1)
-    geom_node = nodes.new(type="ShaderNodeNewGeometry")
-    geom_node.location = (-350, 120)
+    comb_node = nodes.new(type="ShaderNodeCombineColor")
+    comb_node.location = (240, 0)
+    links.new(comb_node.outputs["Color"], emit_node.inputs["Color"])
 
-    bevel_node = nodes.new(type="ShaderNodeBevel")
-    bevel_node.location = (-350, -80)
-    bevel_node.samples = 4
-    bevel_node.inputs["Radius"].default_value = edge_radius
+    tex_coord = nodes.new(type="ShaderNodeTexCoord")
+    tex_coord.location = (-450, 0)
 
-    dot_node = nodes.new(type="ShaderNodeVectorMath")
-    dot_node.operation = 'DOT_PRODUCT'
-    dot_node.location = (-150, 40)
-    links.new(geom_node.outputs["Normal"], dot_node.inputs[0])
-    links.new(bevel_node.outputs["Normal"], dot_node.inputs[1])
+    # R: soft low-frequency tonal mottling
+    noise_mottle = nodes.new(type="ShaderNodeTexNoise")
+    noise_mottle.location = (-200, 180)
+    noise_mottle.inputs["Scale"].default_value = 2.5 * scale
+    noise_mottle.inputs["Detail"].default_value = 6.0
+    noise_mottle.inputs["Roughness"].default_value = 0.65
+    links.new(tex_coord.outputs["Object"], noise_mottle.inputs["Vector"])
+    links.new(noise_mottle.outputs["Fac"], comb_node.inputs["Red"])
+
+    # G: fine brushed/metallic micro-grain
+    noise_grain = nodes.new(type="ShaderNodeTexNoise")
+    noise_grain.location = (-200, 0)
+    noise_grain.inputs["Scale"].default_value = 28.0 * scale
+    noise_grain.inputs["Detail"].default_value = 8.0
+    noise_grain.inputs["Roughness"].default_value = 0.7
+    links.new(tex_coord.outputs["Object"], noise_grain.inputs["Vector"])
+    links.new(noise_grain.outputs["Fac"], comb_node.inputs["Green"])
+
+    # B: sparse small white/grayish micro-specks
+    noise_speck = nodes.new(type="ShaderNodeTexNoise")
+    noise_speck.location = (-200, -180)
+    noise_speck.inputs["Scale"].default_value = 75.0 * scale
+    noise_speck.inputs["Detail"].default_value = 2.0
+    noise_speck.inputs["Roughness"].default_value = 0.5
+    links.new(tex_coord.outputs["Object"], noise_speck.inputs["Vector"])
 
     sub_node = nodes.new(type="ShaderNodeMath")
     sub_node.operation = 'SUBTRACT'
-    sub_node.location = (20, 40)
-    sub_node.inputs[0].default_value = 1.0
-    links.new(dot_node.outputs["Value"], sub_node.inputs[1])
+    sub_node.location = (0, -180)
+    sub_node.inputs[1].default_value = 0.72
+    links.new(noise_speck.outputs["Fac"], sub_node.inputs[0])
 
     mul_node = nodes.new(type="ShaderNodeMath")
     mul_node.operation = 'MULTIPLY'
     mul_node.use_clamp = True
-    mul_node.location = (180, 40)
-    mul_node.inputs[1].default_value = 4.0
+    mul_node.location = (120, -180)
+    mul_node.inputs[1].default_value = 8.0
     links.new(sub_node.outputs["Value"], mul_node.inputs[0])
-    links.new(mul_node.outputs["Value"], emit_node.inputs["Color"])
+    links.new(mul_node.outputs["Value"], comb_node.inputs["Blue"])
 
     target_tex = nodes.new(type="ShaderNodeTexImage")
-    target_tex.location = (180, -200)
-    target_tex.image = edge_img
+    target_tex.location = (240, -240)
+    target_tex.image = scifi_img
     nodes.active = target_tex
     target_tex.select = True
 
@@ -510,7 +787,7 @@ def bake_edge_highlight_into_albedo(
     try:
         for obj in target_objs:
             obj.data.materials.clear()
-            obj.data.materials.append(edge_mat)
+            obj.data.materials.append(scifi_mat)
             for poly in obj.data.polygons:
                 poly.material_index = 0
 
@@ -529,24 +806,56 @@ def bake_edge_highlight_into_albedo(
         )
 
         total_floats = resolution * resolution * 4
-        edge_buf = np.empty(total_floats, dtype=np.float32)
-        edge_img.pixels.foreach_get(edge_buf)
-        edge_arr = edge_buf.reshape((resolution, resolution, 4))
+        scifi_buf = np.empty(total_floats, dtype=np.float32)
+        scifi_img.pixels.foreach_get(scifi_buf)
+        scifi_arr = scifi_buf.reshape((resolution, resolution, 4))
 
+        mottle = (scifi_arr[:, :, 0:1] - 0.5) * 2.0
+        grain = (scifi_arr[:, :, 1:2] - 0.5) * 2.0
+        specks = scifi_arr[:, :, 2:3]
+
+        albedo_img = textures["albedo"]
         albedo_buf = np.empty(total_floats, dtype=np.float32)
         albedo_img.pixels.foreach_get(albedo_buf)
         albedo_arr = albedo_buf.reshape((resolution, resolution, 4))
 
-        highlight = edge_arr[:, :, :3] * edge_strength
+        tone = 1.0 + strength * (0.14 * mottle + 0.08 * grain)
+        speck_mix = np.clip(specks * speck_amount * 0.55, 0.0, 0.65)
+        speck_color = np.array([0.82, 0.85, 0.88], dtype=np.float32)
+
         albedo_arr[:, :, :3] = np.clip(
-            albedo_arr[:, :, :3] + highlight * (1.0 - albedo_arr[:, :, :3]),
+            albedo_arr[:, :, :3] * tone * (1.0 - speck_mix) + speck_color * speck_mix,
             0.0,
             1.0,
         )
-
         albedo_img.pixels.foreach_set(albedo_arr.ravel())
         albedo_img.update()
         albedo_img.pack()
+
+        rough_img = textures.get("roughness")
+        if rough_img is not None:
+            rough_buf = np.empty(total_floats, dtype=np.float32)
+            rough_img.pixels.foreach_get(rough_buf)
+            rough_arr = rough_buf.reshape((resolution, resolution, 4))
+            rough_delta = strength * (0.18 * mottle + 0.10 * grain) - 0.15 * specks * speck_amount
+            rough_arr[:, :, :3] = np.clip(rough_arr[:, :, :3] + rough_delta, 0.08, 0.95)
+            rough_img.pixels.foreach_set(rough_arr.ravel())
+            rough_img.update()
+            rough_img.pack()
+
+        metal_img = textures.get("metallic")
+        if metal_img is not None and metalness_floor > 0.0:
+            metal_buf = np.empty(total_floats, dtype=np.float32)
+            metal_img.pixels.foreach_get(metal_buf)
+            metal_arr = metal_buf.reshape((resolution, resolution, 4))
+            metal_arr[:, :, :3] = np.clip(
+                np.maximum(metal_arr[:, :, :3], metalness_floor),
+                0.0,
+                1.0,
+            )
+            metal_img.pixels.foreach_set(metal_arr.ravel())
+            metal_img.update()
+            metal_img.pack()
     finally:
         scene.render.engine = prev_engine
         if prev_samples is not None and hasattr(scene, "cycles"):
@@ -559,8 +868,8 @@ def bake_edge_highlight_into_albedo(
         if prev_active and prev_active.name in bpy.data.objects:
             context.view_layer.objects.active = prev_active
 
-        bpy.data.materials.remove(edge_mat, do_unlink=True)
-        bpy.data.images.remove(edge_img, do_unlink=True)
+        bpy.data.materials.remove(scifi_mat, do_unlink=True)
+        bpy.data.images.remove(scifi_img, do_unlink=True)
 
 
 def smart_uv_unwrap_solid_faces(
@@ -575,6 +884,7 @@ def smart_uv_unwrap_solid_faces(
     """
     prev_selected = list(context.selected_objects)
     prev_active = context.view_layer.objects.active
+    prev_select_mode = tuple(context.tool_settings.mesh_select_mode)
 
     try:
         for obj in target_objs:
@@ -586,6 +896,7 @@ def smart_uv_unwrap_solid_faces(
             context.view_layer.objects.active = obj
 
             bpy.ops.object.mode_set(mode='EDIT')
+            context.tool_settings.mesh_select_mode = (False, False, True)
             bm = bmesh.from_edit_mesh(obj.data)
             bm.faces.ensure_lookup_table()
 
@@ -613,6 +924,7 @@ def smart_uv_unwrap_solid_faces(
     finally:
         if context.active_object and context.active_object.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
+        context.tool_settings.mesh_select_mode = prev_select_mode
         bpy.ops.object.select_all(action='DESELECT')
         for obj in prev_selected:
             if obj.name in bpy.data.objects:
@@ -754,6 +1066,69 @@ def collect_uv_islands_by_material(
         islands_by_key[mat_key] = islands
 
     return islands_by_key
+
+
+def axis_align_uv_islands(
+    uv_layer: bmesh.types.BMLayerItem,
+    islands_by_key: dict[str, list[list[bmesh.types.BMFace]]],
+    region_lookup: dict[str, dict],
+) -> None:
+    """
+    Rotate each solid-color UV island around its center so its longest edge is
+    strictly horizontal or vertical, reducing diagonal pixel stair-stepping.
+    """
+    for mat_key, islands in islands_by_key.items():
+        reg = region_lookup.get(mat_key)
+        if not reg or reg.get("image") is not None:
+            continue
+
+        for island in islands:
+            best_len_sq = 0.0
+            best_du = 1.0
+            best_dv = 0.0
+            sum_u = 0.0
+            sum_v = 0.0
+            count = 0
+
+            for face in island:
+                loops = face.loops
+                n_loops = len(loops)
+                for i in range(n_loops):
+                    uv_a = loops[i][uv_layer].uv
+                    uv_b = loops[(i + 1) % n_loops][uv_layer].uv
+                    sum_u += uv_a.x
+                    sum_v += uv_a.y
+                    count += 1
+
+                    du = uv_b.x - uv_a.x
+                    dv = uv_b.y - uv_a.y
+                    len_sq = du * du + dv * dv
+                    if len_sq > best_len_sq:
+                        best_len_sq = len_sq
+                        best_du = du
+                        best_dv = dv
+
+            if count == 0 or best_len_sq < 1e-12:
+                continue
+
+            theta = math.atan2(best_dv, best_du)
+            target = round(theta / (math.pi * 0.5)) * (math.pi * 0.5)
+            rot = target - theta
+            if abs(rot) < 1e-5:
+                continue
+
+            cos_r = math.cos(rot)
+            sin_r = math.sin(rot)
+            cu = sum_u / count
+            cv = sum_v / count
+
+            for face in island:
+                for loop in face.loops:
+                    uv = loop[uv_layer].uv
+                    du = uv.x - cu
+                    dv = uv.y - cv
+                    uv.x = cu + du * cos_r - dv * sin_r
+                    uv.y = cv + du * sin_r + dv * cos_r
 
 
 def remap_uvs_to_regions(
@@ -916,7 +1291,7 @@ class RobloxAtlasSettings(PropertyGroup):
     write_material_names: BoolProperty(
         name="Write Material Names",
         description="Render each material's name centered inside its colored atlas region",
-        default=True,
+        default=False,
     )
 
     generate_pbr_maps: BoolProperty(
@@ -996,21 +1371,44 @@ class RobloxAtlasSettings(PropertyGroup):
         default=True,
     )
 
-    edge_highlight: FloatProperty(
-        name="Edge Highlight",
-        description="Brighten convex hard-surface edges in the baked atlas so low-poly silhouettes pop",
-        default=0.0,
+    align_uv_islands: BoolProperty(
+        name="Axis-Align UV Islands (H/V)",
+        description="Rotate each solid-color UV island so its longest edge is horizontal or vertical, reducing diagonal pixel stair-stepping",
+        default=False,
+    )
+
+    apply_angle_shade: BoolProperty(
+        name="Angle / Slope Shading",
+        description="Differentiate faces elevated at angles between 0 and 90 degrees via Manual Albedo shading or a Normal Map",
+        default=False,
+    )
+
+    angle_shade_mode: EnumProperty(
+        name="Mode",
+        description="Choose how shadows are drawn into the single Albedo atlas",
+        items=[
+            ("MANUAL", "Manual (Slope)", "Shade faces angled between 0 and 90 degrees directly in Albedo"),
+            ("NORMAL", "Normal (Directional)", "Use mesh normals against a directional light to draw shadows into Albedo"),
+        ],
+        default="MANUAL",
+    )
+
+    angle_shade_strength: FloatProperty(
+        name="Slope Contrast",
+        description="How much faces angled away from 0 and 90 degrees (peaking at 45 degrees) are shaded differently",
+        default=0.25,
         min=0.0,
         max=1.0,
         subtype='FACTOR',
     )
 
-    edge_radius: FloatProperty(
-        name="Edge Width",
-        description="Bevel radius used to detect sharp edges for Edge Highlight",
-        default=0.02,
-        min=0.001,
-        max=0.5,
+    direction_shade_strength: FloatProperty(
+        name="Top / Side Contrast",
+        description="Subtle shadow difference between top-facing surfaces, vertical walls, and undersides",
+        default=0.15,
+        min=0.0,
+        max=1.0,
+        subtype='FACTOR',
     )
 
     auto_smooth_angle: FloatProperty(
@@ -1020,6 +1418,47 @@ class RobloxAtlasSettings(PropertyGroup):
         min=0.0,
         max=math.radians(180.0),
         subtype='ANGLE',
+    )
+
+    apply_scifi: BoolProperty(
+        name="Sci-Fi Surface (GAR)",
+        description="Add seamless 3D painted-metal mottling, fine grain, and subtle white/grayish micro-specks for clean sci-fi builds",
+        default=False,
+    )
+
+    scifi_strength: FloatProperty(
+        name="Surface Detail",
+        description="Intensity of the subtle painted-metal mottling and grain",
+        default=0.6,
+        min=0.0,
+        max=1.0,
+        subtype='FACTOR',
+    )
+
+    scifi_specks: FloatProperty(
+        name="Micro-Specks",
+        description="Amount of small spread white/grayish specks across the surface",
+        default=0.45,
+        min=0.0,
+        max=1.0,
+        subtype='FACTOR',
+    )
+
+    scifi_scale: FloatProperty(
+        name="Pattern Scale",
+        description="Scale of the 3D sci-fi surface mottling and specks",
+        default=1.0,
+        min=0.1,
+        max=5.0,
+    )
+
+    scifi_metalness: FloatProperty(
+        name="Min Metalness",
+        description="Minimum metalness applied to the Metallic PBR map when PBR Maps are enabled",
+        default=0.35,
+        min=0.0,
+        max=1.0,
+        subtype='FACTOR',
     )
 
 
@@ -1060,10 +1499,17 @@ class ROBLOX_OT_generate_material_atlas(Operator):
             self.report({'WARNING'}, "Select at least one mesh object with faces.")
             return {'CANCELLED'}
 
-        # Restore any existing backup first so re-running cleanly uses original materials
+        # Restore existing backup only if the object still carries a generated atlas material
         for obj in target_objs:
             if BACKUP_PROP_KEY in obj.data:
-                restore_mesh_backup(obj)
+                has_atlas_mat = any(
+                    slot.material and "_RobloxAtlas_Mat" in slot.material.name
+                    for slot in obj.material_slots
+                )
+                if has_atlas_mat:
+                    restore_mesh_backup(obj)
+                else:
+                    del obj.data[BACKUP_PROP_KEY]
 
         for obj in target_objs:
             save_mesh_backup(obj)
@@ -1161,6 +1607,8 @@ class ROBLOX_OT_generate_material_atlas(Operator):
 
             used_keys = list({face_to_mat_key(f) for f in bm.faces})
             islands_by_key = collect_uv_islands_by_material(bm, uv_layer, used_keys, face_to_mat_key)
+            if settings.align_uv_islands:
+                axis_align_uv_islands(uv_layer, islands_by_key, region_lookup)
             remap_uvs_to_regions(
                 uv_layer=uv_layer,
                 islands_by_key=islands_by_key,
@@ -1171,6 +1619,18 @@ class ROBLOX_OT_generate_material_atlas(Operator):
             bm.to_mesh(mesh)
             bm.free()
             mesh.update()
+
+        if settings.apply_scifi:
+            bake_scifi_surface_detail(
+                context=context,
+                target_objs=target_objs,
+                textures=textures,
+                resolution=resolution,
+                strength=settings.scifi_strength,
+                speck_amount=settings.scifi_specks,
+                scale=settings.scifi_scale,
+                metalness_floor=settings.scifi_metalness,
+            )
 
         if settings.apply_ao:
             bake_ambient_occlusion_into_albedo(
@@ -1183,15 +1643,26 @@ class ROBLOX_OT_generate_material_atlas(Operator):
                 ao_samples=settings.ao_samples,
             )
 
-        if settings.edge_highlight > 0.0:
-            bake_edge_highlight_into_albedo(
-                context=context,
-                target_objs=target_objs,
-                albedo_img=textures["albedo"],
-                resolution=resolution,
-                edge_strength=settings.edge_highlight,
-                edge_radius=settings.edge_radius,
-            )
+        if settings.apply_angle_shade:
+            if settings.angle_shade_mode == "NORMAL":
+                bake_normal_shadow_into_albedo(
+                    target_objs=target_objs,
+                    albedo_img=textures["albedo"],
+                    resolution=resolution,
+                    shadow_strength=settings.angle_shade_strength,
+                    dir_strength=settings.direction_shade_strength,
+                )
+            else:
+                bake_angle_shading_into_albedo(
+                    target_objs=target_objs,
+                    albedo_img=textures["albedo"],
+                    resolution=resolution,
+                    slope_strength=settings.angle_shade_strength,
+                    dir_strength=settings.direction_shade_strength,
+                )
+
+        for img in textures.values():
+            img.pack()
 
         for obj in target_objs:
             assign_atlas_material(obj, atlas_mat_name, textures)
@@ -1544,6 +2015,15 @@ class ROBLOX_PT_material_atlas_panel(Panel):
         col.prop(settings, "combine_selected_meshes")
         col.prop(settings, "save_external_copy")
         col.prop(settings, "smart_uv_solid")
+        col.prop(settings, "align_uv_islands")
+
+        angle_box = layout.box()
+        angle_box.prop(settings, "apply_angle_shade")
+        if settings.apply_angle_shade:
+            angle_col = angle_box.column(align=True)
+            angle_col.prop(settings, "angle_shade_mode")
+            angle_col.prop(settings, "angle_shade_strength")
+            angle_col.prop(settings, "direction_shade_strength")
 
         ao_box = layout.box()
         ao_box.prop(settings, "apply_ao")
@@ -1552,9 +2032,16 @@ class ROBLOX_PT_material_atlas_panel(Panel):
             ao_col.prop(settings, "ao_strength")
             ao_col.prop(settings, "ao_distance")
             ao_col.prop(settings, "ao_samples")
-        ao_box.prop(settings, "edge_highlight")
-        if settings.edge_highlight > 0.0:
-            ao_box.prop(settings, "edge_radius")
+
+        scifi_box = layout.box()
+        scifi_box.prop(settings, "apply_scifi")
+        if settings.apply_scifi:
+            scifi_col = scifi_box.column(align=True)
+            scifi_col.prop(settings, "scifi_strength")
+            scifi_col.prop(settings, "scifi_specks")
+            scifi_col.prop(settings, "scifi_scale")
+            if settings.generate_pbr_maps:
+                scifi_col.prop(settings, "scifi_metalness")
 
         layout.separator()
 
