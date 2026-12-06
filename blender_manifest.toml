@@ -1,7 +1,7 @@
-schema_version = "1.0.0"
+schema_version = "1.0.1"
 
 id = "atlas_suite"
-version = "1.0.0"
+version = "1.0.1"
 name = "Atlas Suite (Material & Gradient)"
 tagline = "Bake PBR material atlases, color-ramp gradient atlases, and remap UVs for Roblox & game engines"
 maintainer = "CTS & Aryan"
