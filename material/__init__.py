@@ -990,8 +990,19 @@ def restore_mesh_backup(obj: bpy.types.Object) -> tuple[bool, str]:
         return False, f"Topology changed on '{obj.name}' (polygon count mismatch); cannot restore UVs."
 
     mesh.materials.clear()
+    suffix = ""
+    if bpy.context and hasattr(bpy.context, "scene") and hasattr(bpy.context.scene, "roblox_atlas_settings"):
+        suffix = bpy.context.scene.roblox_atlas_settings.disabled_suffix.strip()
+    candidate_suffixes = tuple(dict.fromkeys([s for s in (suffix, "_disabled", "dissabled") if s]))
+
     for m_name in mat_names:
         mat = bpy.data.materials.get(m_name) if m_name else None
+        if mat is None and m_name:
+            for sfx in candidate_suffixes:
+                mat = bpy.data.materials.get(f"{m_name}{sfx}")
+                if mat is not None:
+                    mat.name = m_name
+                    break
         mesh.materials.append(mat)
 
     for poly, m_idx in zip(mesh.polygons, poly_indices):
@@ -1321,6 +1332,18 @@ class RobloxAtlasSettings(PropertyGroup):
         default=True,
     )
 
+    preserve_original_materials: BoolProperty(
+        name="Keep Original Materials",
+        description="Preserve original materials with Fake User and a disabled suffix so you can edit and repack them later",
+        default=True,
+    )
+
+    disabled_suffix: StringProperty(
+        name="Disabled Suffix",
+        description="Suffix added to preserved original materials after packing",
+        default="_disabled",
+    )
+
     auto_fix_transforms: BoolProperty(
         name="Apply Scale & Fix Normals on Export",
         description="Automatically apply object scale and recalculate inverted normals before FBX export",
@@ -1589,6 +1612,14 @@ class ROBLOX_OT_generate_material_atlas(Operator):
             smart_uv_unwrap_solid_faces(context, target_objs, region_lookup)
 
         atlas_mat_name = f"{base_atlas_name}_Mat"
+        original_mats = []
+        seen_mats = set()
+        for obj in target_objs:
+            for slot in obj.material_slots:
+                m = slot.material
+                if m is not None and m.name != atlas_mat_name and m not in seen_mats:
+                    seen_mats.add(m)
+                    original_mats.append(m)
         for obj in target_objs:
             mesh = obj.data
             bm = bmesh.new()
@@ -1666,6 +1697,13 @@ class ROBLOX_OT_generate_material_atlas(Operator):
 
         for obj in target_objs:
             assign_atlas_material(obj, atlas_mat_name, textures)
+
+        if settings.preserve_original_materials:
+            suffix = settings.disabled_suffix.strip() or "_disabled"
+            for mat in original_mats:
+                mat.use_fake_user = True
+                if not mat.name.endswith(suffix):
+                    mat.name = f"{mat.name}{suffix}"
 
         if settings.save_external_copy and bpy.data.filepath:
             blend_dir = os.path.dirname(bpy.data.filepath)
@@ -2014,6 +2052,9 @@ class ROBLOX_PT_material_atlas_panel(Panel):
         col.prop(settings, "generate_pbr_maps")
         col.prop(settings, "combine_selected_meshes")
         col.prop(settings, "save_external_copy")
+        col.prop(settings, "preserve_original_materials")
+        if settings.preserve_original_materials:
+            col.prop(settings, "disabled_suffix")
         col.prop(settings, "smart_uv_solid")
         col.prop(settings, "align_uv_islands")
 
